@@ -450,9 +450,9 @@ html[data-theme="dark"] .toast{background:#2c3541;}
   <section class="pane input-pane" id="inputPane">
     <div class="pane-head">
       <span class="label">输入</span>
-      <span class="hint">粘贴即解析 · 可拖入 .json 文件 · Ctrl+Enter 立即解析</span>
+      <span class="hint">粘贴即解析 · 支持 JSON / 浏览器 Cookie · 可拖入 .json 文件 · Ctrl+Enter 立即解析</span>
     </div>
-    <textarea id="input" spellcheck="false" autocomplete="off" placeholder='在这里粘贴 JSON，例如 {"name":"Teddy","tags":["dev","json"]}'></textarea>
+    <textarea id="input" spellcheck="false" autocomplete="off" placeholder='在这里粘贴 JSON 或浏览器 Cookie，例如 {"name":"Teddy"} 或 a=1; b=2'></textarea>
     <div class="statusbar">
       <span class="msg" id="status">等待输入…</span>
       <span class="right" id="statusRight"></span>
@@ -546,7 +546,8 @@ html[data-theme="dark"] .toast{background:#2c3541;}
 <div class="mask-ov" id="maskOv">
   <div class="mask-dlg" role="dialog" aria-modal="true" aria-labelledby="maskTitle">
     <h3 id="maskTitle">数据脱敏</h3>
-    <p class="desc">把当前 JSON 中的值替换为假数据，并保持原有格式：字母仍是字母，数字仍是数字，符号和位数不变。key 与结构不变。应用后可点“撤销脱敏”恢复。</p>
+    <p class="desc">把当前 JSON 或浏览器 Cookie 中的值替换为假数据，并保持原有格式：字母仍是字母，数字仍是数字，符号和位数不变。key 与结构不变。应用后可点“撤销脱敏”恢复。</p>
+    <p class="note" id="maskFmtHint" style="display:none"></p>
     <label class="fld">忽略的 key（逗号分隔，这些字段保持原值）
       <input type="text" id="maskIgnore" placeholder="例如 status, productCode" spellcheck="false" autocomplete="off">
     </label>
@@ -798,7 +799,8 @@ var Masker = (function () {
   }
 
   /* ---------- 主入口 ---------- */
-  function mask(value, opts) {
+  // 引擎：seed / 忽略列表 / 枚举统计 与具体数据形态无关，JSON 与 Cookie 共用
+  function createEngine(opts, value) {
     opts = opts || {};
     var seed = opts.seed ? String(opts.seed) : String(Math.random()) + "|" + Date.now();
     var keepEnums = opts.keepEnums !== false;
@@ -819,13 +821,15 @@ var Masker = (function () {
       } else if (v && typeof v === "object") {
         Object.keys(v).forEach(function (k) { collect(v[k], k); });
       }
-    })(value, null);
+    })(value === undefined ? null : value, null);
     function isEnumKey(key) {
       var c = key !== null && counts[key];
       return !!c && c.total >= 3 && c.distinct * 2 <= c.total;
     }
 
     function rngFor(s) { return makeRng(seed + "\u0001" + s); }
+
+    function isIgnored(key) { return key !== null && key !== undefined && !!ignore[String(key).toLowerCase()]; }
 
     function maskString(s, key) {
       if (!s.trim()) return null;
@@ -851,7 +855,7 @@ var Masker = (function () {
 
     function walk(v, key) {
       if (v === null || typeof v === "boolean") return v;
-      if (key !== null && ignore[key.toLowerCase()]) { stats.kept++; return v; }
+      if (isIgnored(key)) { stats.kept++; return v; }
       if (typeof v === "string") {
         var r = maskString(v, key);
         if (r === null) return v;
@@ -872,10 +876,132 @@ var Masker = (function () {
       return v;
     }
 
-    return { value: walk(value, null), stats: stats };
+    return { stats: stats, maskString: maskString, isIgnored: isIgnored, walk: walk, rngFor: rngFor };
   }
 
-  return { mask: mask };
+  function mask(value, opts) {
+    var eng = createEngine(opts, value);
+    return { value: eng.walk(value, null), stats: eng.stats };
+  }
+
+  /* ---------- 浏览器 Cookie 字符串（name=value; name=value） ---------- */
+  var RE_COOKIE_NAME = /^[^\s=;,"'\\]+$/;
+
+  // 拆分：返回 { pairs:[{name,value,quoted}], trailingSemi }，任何一段不合规就返回 null
+  function splitCookie(text) {
+    var t = String(text == null ? "" : text).replace(/^\s+|\s+$/g, "");
+    if (!t) return null;
+    var pairs = [], trailingSemi = false, i = 0, n = t.length;
+    function isSep(ch) { return ch === ";" || ch === " " || ch === "\t" || ch === "\n" || ch === "\r"; }
+    while (i < n) {
+      while (i < n && isSep(t.charAt(i))) i++;
+      if (i >= n) { trailingSemi = true; break; }
+      var eq = t.indexOf("=", i);
+      if (eq < 0) return null;
+      var name = t.slice(i, eq).replace(/\s+$/, "");
+      if (!name || !RE_COOKIE_NAME.test(name)) return null;
+
+      var j = eq + 1, value, quoted = false;
+      while (j < n && (t.charAt(j) === " " || t.charAt(j) === "\t")) j++;   // 容忍 "a= 1" 这类粘贴
+      if (t.charAt(j) === '"') {
+        quoted = true;
+        var end = j + 1;
+        while (end < n) {
+          if (t.charAt(end) === "\\") { end += 2; continue; }
+          if (t.charAt(end) === '"') break;
+          end++;
+        }
+        if (end >= n) return null;
+        value = t.slice(j + 1, end);
+        j = end + 1;
+        while (j < n && (t.charAt(j) === " " || t.charAt(j) === "\t")) j++;
+        if (j < n && t.charAt(j) !== ";" && t.charAt(j) !== "\n" && t.charAt(j) !== "\r") return null;
+      } else {
+        var semi = -1;
+        for (var k = j; k < n; k++) { if (t.charAt(k) === ";" || t.charAt(k) === "\n" || t.charAt(k) === "\r") { semi = k; break; } }
+        var endv = semi < 0 ? n : semi;
+        value = t.slice(j, endv).replace(/\s+$/, "");
+        if (/["\\]/.test(value)) return null;   // 未加引号却出现引号/反斜杠 → 不是 Cookie
+        j = endv;
+      }
+      pairs.push({ name: name, value: value, quoted: quoted });
+      i = j;
+    }
+    if (!pairs.length) return null;
+    return { pairs: pairs, trailingSemi: trailingSemi };
+  }
+
+  function serializeCookie(pairs, pretty, trailingSemi) {
+    var list = pairs.map(function (p) {
+      return p.name + "=" + (p.quoted ? '"' + p.value + '"' : p.value);
+    });
+    if (!list.length) return "";
+    if (pretty) return list.join(";\n") + (trailingSemi ? ";" : "");
+    return list.join("; ") + (trailingSemi ? ";" : "");
+  }
+
+  function pairsToObject(pairs) {
+    var o = {};
+    pairs.forEach(function (p) {
+      if (p.name === "__proto__") Object.defineProperty(o, p.name, { value: p.value, enumerable: true, writable: true, configurable: true });
+      else o[p.name] = p.value;
+    });
+    return o;
+  }
+
+  function detectCookie(text) {
+    var t = String(text == null ? "" : text).trim();
+    if (!t || t.length > 2000000) return false;
+    var c0 = t.charAt(0);
+    if (c0 === "{" || c0 === "[" || c0 === '"') return false;   // 明显是 JSON
+    var r = splitCookie(t);
+    if (!r) return false;
+    return r.pairs.some(function (p) { return p.value !== ""; });
+  }
+
+  function parseCookie(text) {
+    var t = String(text == null ? "" : text).trim();
+    if (!detectCookie(t)) return null;
+    var r = splitCookie(t);
+    return { pairs: r.pairs, trailingSemi: r.trailingSemi, value: pairsToObject(r.pairs) };
+  }
+
+  function maskCookie(text, opts) {
+    var pc = parseCookie(text);
+    if (!pc) return null;
+    opts = opts || {};
+    // Cookie 值基本是随机串而非枚举，强制关闭 keepEnums，避免 mk3SLVN4HKm 这类 token 被当成标识符放过
+    var eng = createEngine({ seed: opts.seed, keepEnums: false, ignoreKeys: opts.ignoreKeys }, null);
+    var out = [];
+    pc.pairs.forEach(function (p) {
+      if (eng.isIgnored(p.name)) { eng.stats.kept++; out.push({ name: p.name, value: p.value, quoted: p.quoted }); return; }
+      if (!p.value) { out.push({ name: p.name, value: p.value, quoted: p.quoted }); return; }
+      var m = null;
+      // BAIDUID=992CF6…:FG=1 这类「长十六进制 + 标记」：十六进制段按 hex 替换，其余按原规则
+      var hm = /^([0-9A-Fa-f]{16,})([^0-9A-Za-z][\s\S]*)$/.exec(p.value);
+      if (hm) m = hexMask(hm[1], eng.rngFor(p.value)) + eng.maskString(hm[2], p.name);
+      else m = eng.maskString(p.value, p.name);
+      out.push({ name: p.name, value: m === null ? p.value : m, quoted: p.quoted });
+    });
+    return {
+      text: serializeCookie(out, false, pc.trailingSemi),
+      pretty: serializeCookie(out, true, pc.trailingSemi),
+      value: pairsToObject(out),
+      pairs: out,
+      trailingSemi: pc.trailingSemi,
+      stats: eng.stats
+    };
+  }
+
+  return {
+    mask: mask,
+    cookie: {
+      detect: detectCookie,
+      parse: parseCookie,
+      serialize: serializeCookie,
+      mask: maskCookie
+    }
+  };
 })();
 </script>
 <script>
@@ -928,6 +1054,9 @@ var Masker = (function () {
     value: undefined,
     hasValue: false,
     raw: "",
+    format: "json",        // json / cookie
+    cookiePairs: null,     // Cookie 模式的键值对（保序，含重复名）
+    cookieTrailingSemi: false,
     error: null,
     search: "",
     matchIds: {},      // pathId -> true，命中的行
@@ -1102,6 +1231,18 @@ var Masker = (function () {
         }
         if (okAll) return { ok: true, value: arr, note: "NDJSON（每行一个 JSON，已合并为数组）" };
       }
+      // 最后一档：浏览器 Cookie（name=value; name=value）
+      var ck = Masker.cookie.parse(raw);
+      if (ck) {
+        return {
+          ok: true,
+          value: ck.value,
+          format: "cookie",
+          cookiePairs: ck.pairs,
+          trailingSemi: ck.trailingSemi,
+          note: "浏览器 Cookie（" + ck.pairs.length + " 个键值对）"
+        };
+      }
       return { ok: false, error: e1, text: raw };
     }
   }
@@ -1151,6 +1292,8 @@ var Masker = (function () {
     if (!text.trim()) {
       state.hasValue = false;
       state.value = undefined;
+      state.format = "json";
+      state.cookiePairs = null;
       state.error = null;
       state.search = "";
       state.tableArr = null;
@@ -1175,6 +1318,9 @@ var Masker = (function () {
 
     state.value = res.value;
     state.hasValue = true;
+    state.format = res.format || "json";
+    state.cookiePairs = res.cookiePairs || null;
+    state.cookieTrailingSemi = !!res.trailingSemi;
     state.error = null;
     state.parsedAt = Date.now();
     state.userOpen = {};
@@ -1187,9 +1333,13 @@ var Masker = (function () {
     state.tableList = [];
     state.tableSort = { col: -1, dir: 0 };
 
-    var stats = analyze(res.value);
-    var kind = Array.isArray(res.value) ? "数组" : (isContainer(res.value) ? "对象" : typeof res.value);
-    setStatus("已解析 · " + res.note + " · " + kind + " · " + stats.count + " 节点 · 深度 " + stats.depth, "ok");
+    if (state.format === "cookie") {
+      setStatus("已解析 · " + res.note, "ok");
+    } else {
+      var stats = analyze(res.value);
+      var kind = Array.isArray(res.value) ? "数组" : (isContainer(res.value) ? "对象" : typeof res.value);
+      setStatus("已解析 · " + res.note + " · " + kind + " · " + stats.count + " 节点 · 深度 " + stats.depth, "ok");
+    }
     els.statusRight.textContent = fmtSize(byteLen(text));
 
     renderAll();
@@ -1390,9 +1540,15 @@ var Masker = (function () {
     }
   }
 
+  function cookieText(pretty) {
+    if (!state.cookiePairs) return "";
+    return Masker.cookie.serialize(state.cookiePairs, !!pretty, state.cookieTrailingSemi);
+  }
+
   function renderRaw() {
     if (state.tab !== "raw") return;
-    els.raw.textContent = state.hasValue ? JSON.stringify(state.value, null, 2) : "";
+    if (!state.hasValue) { els.raw.textContent = ""; return; }
+    els.raw.textContent = state.format === "cookie" ? cookieText(true) : JSON.stringify(state.value, null, 2);
   }
 
   /* ================= 表格视图 ================= */
@@ -2685,6 +2841,8 @@ var Masker = (function () {
     els.input.value = "";
     state.hasValue = false;
     state.value = undefined;
+    state.format = "json";
+    state.cookiePairs = null;
     state.search = "";
     state.tableArr = null;
     state.tablePath = [];
@@ -2707,6 +2865,12 @@ var Masker = (function () {
 
   document.getElementById("btnFormat").addEventListener("click", function () {
     if (!els.input.value.trim()) return;
+    var ck = Masker.cookie.parse(els.input.value);
+    if (ck) {   // Cookie：一行一个键值对
+      els.input.value = Masker.cookie.serialize(ck.pairs, true, ck.trailingSemi);
+      parseNow();
+      return;
+    }
     var res = tryParse(els.input.value);
     if (!res.ok) { setStatus(errorDetail(els.input.value, res.error), "err"); return; }
     els.input.value = JSON.stringify(res.value, null, 2);
@@ -2715,6 +2879,12 @@ var Masker = (function () {
 
   document.getElementById("btnMinify").addEventListener("click", function () {
     if (!els.input.value.trim()) return;
+    var ck = Masker.cookie.parse(els.input.value);
+    if (ck) {   // Cookie：单行 k=v; k=v
+      els.input.value = Masker.cookie.serialize(ck.pairs, false, ck.trailingSemi);
+      parseNow();
+      return;
+    }
     var res = tryParse(els.input.value);
     if (!res.ok) { setStatus(errorDetail(els.input.value, res.error), "err"); return; }
     els.input.value = JSON.stringify(res.value);
@@ -2725,6 +2895,7 @@ var Masker = (function () {
   var maskSnap = null;   // 脱敏前的原文，用于撤销
   var maskOv = document.getElementById("maskOv");
   var btnUnmask = document.getElementById("btnUnmask");
+  var maskEnumPref = true;   // 用户对“保留枚举”的手动偏好，Cookie 模式下临时关闭
 
   function setMaskSnap(text) {
     maskSnap = text;
@@ -2732,11 +2903,28 @@ var Masker = (function () {
   }
   function openMask() {
     if (!els.input.value.trim()) { toast("没有可脱敏的内容"); return; }
+    var isCookie = Masker.cookie.detect(els.input.value);
+    var chk = document.getElementById("maskEnum");
+    var hint = document.getElementById("maskFmtHint");
+    if (isCookie) {
+      var ck = Masker.cookie.parse(els.input.value);
+      chk.disabled = true;
+      chk.checked = false;
+      hint.textContent = "检测到浏览器 Cookie 格式（" + ck.pairs.length + " 个键值对）：逐条替换 name=value 中的 value，名称保持不变，输出仍是可直接回填浏览器的 Cookie 字符串。Cookie 值多为随机串，此处不启用“保留枚举”。";
+      hint.style.display = "";
+    } else {
+      chk.disabled = false;
+      chk.checked = maskEnumPref;
+      hint.style.display = "none";
+    }
     maskOv.classList.add("show");
     document.getElementById("maskApply").focus();
   }
   function closeMask() { maskOv.classList.remove("show"); }
 
+  document.getElementById("maskEnum").addEventListener("change", function () {
+    if (!this.disabled) maskEnumPref = this.checked;
+  });
   document.getElementById("btnMask").addEventListener("click", openMask);
   document.getElementById("maskCancel").addEventListener("click", closeMask);
   maskOv.addEventListener("mousedown", function (e) { if (e.target === maskOv) closeMask(); });
@@ -2747,13 +2935,25 @@ var Masker = (function () {
   document.getElementById("maskApply").addEventListener("click", function () {
     var res = tryParse(els.input.value);
     if (!res.ok) { closeMask(); setStatus(errorDetail(els.input.value, res.error), "err"); return; }
-    var out = Masker.mask(res.value, {
+    var opts = {
       seed: document.getElementById("maskSeed").value.trim(),
       ignoreKeys: document.getElementById("maskIgnore").value.split(/[,，\s]+/),
       keepEnums: document.getElementById("maskEnum").checked
-    });
+    };
     // 已有快照时保留最早的原文，连续脱敏也能一次撤销回原始数据
     if (maskSnap === null) setMaskSnap(els.input.value);
+
+    if (res.format === "cookie") {
+      var mc = Masker.cookie.mask(els.input.value, opts);
+      if (!mc) { closeMask(); setStatus("Cookie 解析失败", "err"); return; }
+      els.input.value = mc.text;
+      closeMask();
+      parseNow();
+      toast("已脱敏：" + mc.stats.strings + " 个 Cookie 值，保留 " + mc.stats.kept + " 个");
+      return;
+    }
+
+    var out = Masker.mask(res.value, opts);
     els.input.value = JSON.stringify(out.value, null, 2);
     closeMask();
     parseNow();
@@ -2770,13 +2970,19 @@ var Masker = (function () {
 
   document.getElementById("btnCopyAll").addEventListener("click", function () {
     if (!state.hasValue) { toast("没有可复制的内容"); return; }
-    copyText(JSON.stringify(state.value, null, 2)).then(function (ok) {
-      toast(ok ? "已复制完整 JSON" : "复制失败");
+    var isCookie = state.format === "cookie";
+    copyText(isCookie ? cookieText(false) : JSON.stringify(state.value, null, 2)).then(function (ok) {
+      toast(ok ? (isCookie ? "已复制 Cookie 字符串" : "已复制完整 JSON") : "复制失败");
     });
   });
 
   document.getElementById("btnDownload").addEventListener("click", function () {
     if (!state.hasValue) { toast("没有可下载的内容"); return; }
+    if (state.format === "cookie") {
+      downloadText(cookieText(false), "cookies.txt", "text/plain");
+      toast("已下载 cookies.txt");
+      return;
+    }
     downloadText(JSON.stringify(state.value, null, 2), "data.json", "application/json");
     toast("已下载 data.json");
   });
@@ -2830,9 +3036,7 @@ var Masker = (function () {
     els.btnPrev.style.display = (isTable || isType) ? "none" : "";
     els.btnNext.style.display = (isTable || isType) ? "none" : "";
 
-    if (isRaw) {
-      els.raw.textContent = state.hasValue ? JSON.stringify(state.value, null, 2) : "";
-    }
+    if (isRaw) renderRaw();
     if (isTable) {
       if (!state.tableArr) autoPickTable();
       els.matchInfo.textContent = "";
